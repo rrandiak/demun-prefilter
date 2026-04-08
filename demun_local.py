@@ -4,6 +4,8 @@ demun_local.py — run demun-prefilter inference locally, no HTTP overhead.
 Sources:
     folder      Read JPEGs from a local directory
     iipsrv      Fetch from an IIPImage server at a given size
+    iiif        Fetch from a IIIF image server
+                URL: {base_url}/{image_path}/full/^{W},{H}/0/default.jpg
 
 Usage:
     # local folder
@@ -16,12 +18,20 @@ Usage:
                           --image-list images.txt
                           --output results.csv
 
+    # IIIF server
+    python demun_local.py --source iiif
+                          --base-url https://imageserver/meditor
+                          --image-list image_paths.txt
+                          --output results.csv
+                          --iiif-size 800,     # optional: IIIF size string
+
 Options:
     --variant       b4 | b0           (default: from config.json)
     --checkpoint    path/to/model.pth (default: from config.json)
     --batch-size    GPU batch size    (default: 32)
     --threshold     float [0,1]       (default: 0.5)
     --workers       decode threads    (default: 8)
+    --iiif-size     IIIF size string  (default: ^{CROP},{CROP}; e.g. "800," or "^512,512")
 """
 import argparse
 import csv
@@ -35,16 +45,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+import requests
+
 import numpy as np
 import torch
 import torch.nn as nn
 from PIL import Image
-from torchvision import transforms, models
+from torchvision import models, transforms
 from torchvision.models import EfficientNet_B0_Weights, EfficientNet_B4_Weights
 from torchvision.transforms import InterpolationMode
 
 try:
-    from turbojpeg import TurboJPEG, TJPF_RGB
+    from turbojpeg import TJPF_RGB, TurboJPEG
     _turbo = TurboJPEG()
 except Exception:
     _turbo = None
@@ -62,9 +74,9 @@ if USE_CUDA:
 
 # ── args ──────────────────────────────────────────────────────────────────────
 parser = argparse.ArgumentParser()
-parser.add_argument("--source",      default="folder", choices=["folder", "iipsrv"])
+parser.add_argument("--source",      default="folder", choices=["folder", "iipsrv", "iiif"])
 parser.add_argument("--input",       default=None,  help="Folder of images (source=folder)")
-parser.add_argument("--base-url",    default=None,  help="IIPImage base URL (source=iipsrv)")
+parser.add_argument("--base-url",    default=None,  help="IIPImage base URL (source=iipsrv, iiif)")
 parser.add_argument("--image-list",  default=None,  help="Text file with image paths, one per line")
 parser.add_argument("--output",      default="results.csv")
 parser.add_argument("--variant",     default=None,  choices=["b4", "b0"])
@@ -73,6 +85,8 @@ parser.add_argument("--batch-size",  type=int, default=32)
 parser.add_argument("--threshold",   type=float, default=None)
 parser.add_argument("--workers",     type=int, default=min(8, os.cpu_count() or 4))
 parser.add_argument("--config",      default="config.json")
+parser.add_argument("--iiif-size",   default=None,
+                    help="IIIF size string to use instead of ^{CROP},{CROP} (e.g. '800,' or '^512,512')")
 args = parser.parse_args()
 
 # ── load config ───────────────────────────────────────────────────────────────
@@ -174,9 +188,22 @@ def collect_items() -> List[str]:
             return [line.strip() for line in f if line.strip()]
 
 
-# ── iipsrv fetch stats (thread-safe) ──────────────────────────────────────────
+# ── thread-local HTTP sessions ────────────────────────────────────────────────
+_tls = threading.local()
+
+
+def _session() -> requests.Session:
+    """Return a per-thread requests.Session, creating it on first use."""
+    s = getattr(_tls, "session", None)
+    if s is None:
+        s = requests.Session()
+        _tls.session = s
+    return s
+
+
+# ── fetch stats (thread-safe) ─────────────────────────────────────────────────
 _fetch_lock  = threading.Lock()
-_fetch_count = 0      # images successfully fetched from iipsrv
+_fetch_count = 0      # images successfully fetched from remote
 _fetch_bytes = 0      # total bytes received
 
 
@@ -204,12 +231,20 @@ def decode_item(item: str) -> Tuple[str, Optional[np.ndarray]]:
         if args.source == "folder":
             data = Path(item).read_bytes()
             arr = _jpeg_to_array(data)
-        else:
-            import urllib.request
+        elif args.source == "iipsrv":
             url = (f"{args.base_url}?FIF={item}"
                    f"&WID={CROP_SIZE}&HEI={CROP_SIZE}&CVT=JPEG")
-            with urllib.request.urlopen(url, timeout=30) as r:
-                data = r.read()
+            resp = _session().get(url, timeout=30)
+            resp.raise_for_status()
+            data = resp.content
+            _record_fetch(len(data))
+            arr = _jpeg_to_array(data)
+        else:  # iiif
+            iiif_size = args.iiif_size if args.iiif_size else f"^{CROP_SIZE},{CROP_SIZE}"
+            url = f"{args.base_url}/{item}/full/{iiif_size}/0/default.jpg"
+            resp = _session().get(url, timeout=30)
+            resp.raise_for_status()
+            data = resp.content
             _record_fetch(len(data))
             arr = _jpeg_to_array(data)
         return item, arr
@@ -296,6 +331,7 @@ def decode_chunk(chunk: List[str]):
 
 from concurrent.futures import Future
 
+
 def submit_decode(chunk):
     return pool.submit(decode_chunk, chunk)
 
@@ -323,16 +359,16 @@ for chunk in chunk_iter:
         probs = run_batch(valid_arrays)
         for name, prob in zip(valid_names, probs):
             label = "YES" if prob >= THRESHOLD else "NO"
-            writer.writerow([Path(name).name, label, f"{prob:.6f}"])
+            writer.writerow([name, label, f"{prob:.6f}"])
 
     for name, arr in zip(names, arrays):
         if arr is None:
-            writer.writerow([Path(name).name, "ERROR", ""])
+            writer.writerow([name, "ERROR", ""])
 
     total_done += len(names)
     elapsed = time.perf_counter() - t0
     fetch_suffix = ""
-    if args.source == "iipsrv":
+    if args.source in ("iipsrv", "iiif"):
         with _fetch_lock:
             fc, fb = _fetch_count, _fetch_bytes
         fetch_suffix = (f"  [fetch: {fc/elapsed:.0f} img/s"
@@ -350,14 +386,14 @@ if pending is not None:
         probs = run_batch(valid_arrays)
         for name, prob in zip(valid_names, probs):
             label = "YES" if prob >= THRESHOLD else "NO"
-            writer.writerow([Path(name).name, label, f"{prob:.6f}"])
+            writer.writerow([name, label, f"{prob:.6f}"])
     for name, arr in zip(names, arrays):
         if arr is None:
-            writer.writerow([Path(name).name, "ERROR", ""])
+            writer.writerow([name, "ERROR", ""])
     total_done += len(names)
     elapsed = time.perf_counter() - t0
     fetch_suffix = ""
-    if args.source == "iipsrv":
+    if args.source in ("iipsrv", "iiif"):
         with _fetch_lock:
             fc, fb = _fetch_count, _fetch_bytes
         fetch_suffix = (f"  [fetch: {fc/elapsed:.0f} img/s"
@@ -371,11 +407,12 @@ pool.shutdown(wait=False)
 
 print(f"\n\nProcessed : {total_done} images in {elapsed:.1f}s")
 print(f"Throughput: {total_done / elapsed:.0f} img/s")
-if args.source == "iipsrv":
+if args.source in ("iipsrv", "iiif"):
     with _fetch_lock:
         fc, fb = _fetch_count, _fetch_bytes
     print(f"Fetch rate: {fc/elapsed:.0f} img/s  ({fb/elapsed/1e6:.1f} MB/s  "
           f"{fb/fc/1e3:.1f} KB/img avg)" if fc else "Fetch rate: 0 img/s")
 yes = sum(1 for row in csv.reader(open(out_path)) if len(row) > 1 and row[1] == "YES")
 print(f"Results   : {yes} YES  /  {total_done - yes - errors} NO  /  {errors} errors")
+print(f"Saved     : {out_path}")
 print(f"Saved     : {out_path}")
